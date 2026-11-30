@@ -2,22 +2,24 @@
 
 namespace App\Models;
 
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class Employee extends Model
 {
-    use HasFactory;
+    public $timestamps = false;
 
     protected $fillable = [
         'first_name',
+        'surname',
         'last_name',
-        'email',
-        'phone',
+        'egn_encrypted',
+        'contact',
         'hire_date',
+        'department_id',
+        'position_id',
+        'remaining_leave_days',
+        'salary',
+        'is_active',
+        'termination_date',
     ];
-    public function departmentHistory()
-    {
-        return $this->hasMany(EmployeeDepartmentHistory::class);
-    }
 }

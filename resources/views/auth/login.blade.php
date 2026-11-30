@@ -2,6 +2,7 @@
 <html lang="bg">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Вход в системата</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
 </head>
@@ -16,7 +17,7 @@
                 </div>
                 <div class="card-body p-4">
                     @if($errors->any())
-                        <div class="alert alert-danger p-2">
+                        <div class="alert alert-danger p-2 small">
                             {{ $errors->first() }}
                         </div>
                     @endif
@@ -24,8 +25,17 @@
                     <form action="{{ url('/login') }}" method="POST">
                         @csrf
                         <div class="mb-3">
-                            <label for="email" class="form-label">Имейл адрес</label>
-                            <input type="email" name="email" id="email" class="form-control" value="{{ old('email') }}" required autofocus>
+                            <label for="login" class="form-label">Потребителско име или имейл</label>
+                            <input
+                                type="text"
+                                name="login"
+                                id="login"
+                                class="form-control"
+                                value="{{ old('login') }}"
+                                placeholder="admin, zas или имейл@school.bg"
+                                required
+                                autofocus
+                            >
                         </div>
                         <div class="mb-3">
                             <label for="password" class="form-label">Парола</label>
