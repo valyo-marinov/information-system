@@ -44,25 +44,50 @@
     @endif
 
     <div class="row">
-        <!-- Кой е в отпуск днес -->
-        <div class="col-md-6 mb-4">
-            <div class="card shadow-sm h-100 border-primary">
-                <div class="card-header bg-primary text-white">В отпуск днес ({{ \Carbon\Carbon::parse($today)->format('d.m.Y') }})</div>
-                <div class="card-body">
-                    <ul class="list-group list-group-flush">
-                        @forelse($onLeaveToday as $leave)
-                            <li class="list-group-item d-flex justify-content-between align-items-center">
-                                {{ $leave->first_name }} {{ $leave->last_name }}
-                                <span class="badge bg-secondary">{{ $leave->leave_name }} (до {{ \Carbon\Carbon::parse($leave->end_date)->format('d.m') }})</span>
-                            </li>
-                        @empty
-                            <li class="list-group-item text-muted">Няма служители в отпуск днес.</li>
-                        @endforelse
-                    </ul>
-                </div>
+    <!-- Кой е в отпуск днес -->
+<div class="col-md-6 mb-4">
+    <div class="card shadow-sm h-100 border-primary">
+        <div class="card-header bg-primary text-white">
+            В отпуск днес ({{ \Carbon\Carbon::parse($today)->format('d.m.Y') }})
+        </div>
+        <div class="card-body">
+            <ul class="list-group list-group-flush">
+                @forelse($onLeaveToday as $leave)
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        {{ $leave->first_name }} {{ $leave->last_name }}
+                        <span class="badge bg-secondary">
+                            {{ $leave->leave_name }} (до {{ \Carbon\Carbon::parse($leave->end_date)->format('d.m') }})
+                        </span>
+                    </li>
+                @empty
+                    <li class="list-group-item text-muted">Няма служители в отпуск днес.</li>
+                @endforelse
+            </ul>
+
+            <hr class="my-3">
+            <h6 class="text-muted mb-2">По вид отсъствие днес:</h6>
+            <div class="row g-2">
+                @foreach($onLeaveTodayByType ?? [] as $type)
+                    @php
+                        $lowerName = mb_strtolower($type->name);
+                        $badgeClass = match (true) {
+                            str_contains($lowerName, 'болничен') => 'bg-danger',
+                            str_contains($lowerName, 'неплатен') => 'bg-secondary',
+                            str_contains($lowerName, 'квалификац') || str_contains($lowerName, 'конференц') => 'bg-info text-dark',
+                            default => 'bg-success',
+                        };
+                    @endphp
+                    <div class="col-6">
+                        <div class="border rounded p-2 d-flex justify-content-between align-items-center bg-light h-100">
+                            <span class="small fw-semibold">{{ $type->name }}</span>
+                            <span class="badge {{ $badgeClass }} rounded-pill">{{ $type->total }}</span>
+                        </div>
+                    </div>
+                @endforeach
             </div>
         </div>
-
+    </div>
+</div>
         <!-- Оставащи дни платен отпуск -->
         <div class="col-md-6 mb-4">
             <div class="card shadow-sm h-100 border-success">
@@ -137,11 +162,15 @@
                                 <input type="time" name="check_out" class="form-control form-control-sm" value="17:00">
                             </div>
                             <div class="col-md-4">
-                                <label class="form-label small mb-1">Статус</label>
-                                <select name="status" class="form-select form-select-sm" required>
-                                    <option value="OFFICE">OFFICE</option>
-                                    <option value="REMOTE">REMOTE</option>
-                                </select>
+                              <div class="col-md-6">
+  <label class="form-label small mb-1">Статус</label>
+    <select name="status" class="form-select form-select-sm" required>
+        <option value="OFFICE">OFFICE (Присъствено)</option>
+        <option value="REMOTE">REMOTE (Дистанционно)</option>
+        <option value="SICK_LEAVE">SICK_LEAVE (Болничен)</option>
+        <option value="LATE">LATE (Закъснение)</option>
+    </select>
+</div>
                             </div>
                             <div class="col-12">
                                 <button type="submit" class="btn btn-warning btn-sm w-100">Запиши присъствие</button>
@@ -191,6 +220,5 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 });
 </script>
-
 </body>
 </html>

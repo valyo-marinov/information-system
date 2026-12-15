@@ -7,10 +7,12 @@ use App\Models\Employee;
 use App\Models\EmployeeDepartmentHistory;
 use App\Models\EmployeeTraining;
 use App\Models\Training;
-use Illuminate\Support\Facades\DB;
-use Carbon\Carbon;
 use App\Models\PerformanceReview;
 use App\Models\AttendanceRecord;
+use App\Models\SchoolClass;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Carbon\Carbon;
 
 class EmployeeController extends Controller
 {
@@ -38,6 +40,329 @@ class EmployeeController extends Controller
         return $account && in_array(strtoupper($account->role), ['ADMIN', 'MANAGER'], true);
     }
 
+    // 1. Списък със служители (САМО ЗА ДИРЕКТОР / HR)
+    public function index()
+    {
+        if (!$this->isAdmin()) {
+            abort(403, 'Нямате достъп до списъка със служители.');
+        }
+
+        $employees = Employee::with('schoolClass')->get();
+        $departments = DB::table('departments')->get();
+        $positions = DB::table('positions')->get();
+        $classes = SchoolClass::orderBy('grade')->orderBy('section')->get();
+        $trainings = Training::all();
+        $accountsByEmployee = DB::table('user_accounts')->get()->keyBy('employee_id');
+
+        $employeeTrainings = DB::table('employee_trainings')
+            ->join('trainings', 'employee_trainings.training_id', '=', 'trainings.id')
+            ->select('employee_trainings.*', 'trainings.title', 'trainings.provider')
+            ->get()
+            ->groupBy('employee_id');
+
+        return view('employees.index', compact(
+            'employees',
+            'departments',
+            'positions',
+            'classes',
+            'trainings',
+            'employeeTrainings',
+            'accountsByEmployee'
+        ));
+    }
+
+    // 2. Добавяне на нов служител + клас + акаунт за вход
+    public function store(Request $request)
+    {
+        if (!$this->isAdmin()) {
+            abort(403);
+        }
+
+        $request->validate([
+            'first_name'      => 'required|string|max:50',
+            'surname'         => 'required|string|max:50',
+            'last_name'       => 'required|string|max:50',
+            'egn'             => 'required|string|max:20',
+            'hire_date'       => 'required|date',
+            'department_id'   => 'nullable|integer',
+            'school_class_id' => 'nullable|exists:school_classes,id',
+            'position_id'     => 'nullable|integer',
+            'salary'          => 'nullable|numeric',
+            'contact'         => 'nullable|string|max:255',
+            'email'           => 'nullable|email|max:150',
+        ]);
+
+        $employee = Employee::create([
+            'first_name'           => $request->first_name,
+            'surname'              => $request->surname,
+            'last_name'            => $request->last_name,
+            'egn_encrypted'        => 'ENC_EGN_' . $request->egn,
+            'contact'              => $request->contact,
+            'hire_date'            => $request->hire_date,
+            'department_id'        => $request->department_id,
+            'school_class_id'      => $request->school_class_id,
+            'position_id'          => $request->position_id,
+            'remaining_leave_days' => 20,
+            'salary'               => $request->salary,
+            'is_active'            => 1,
+        ]);
+
+        // Свързваме учителя като класен ръководител в school_classes
+        if ($request->filled('school_class_id')) {
+            // Ако друг учител е бил класен на този клас, освобождаваме го
+            Employee::where('school_class_id', $request->school_class_id)
+                ->where('id', '!=', $employee->id)
+                ->update(['school_class_id' => null]);
+
+            SchoolClass::where('id', $request->school_class_id)
+                ->update(['class_teacher_id' => $employee->id]);
+        }
+
+        if ($request->department_id || $request->school_class_id) {
+            $className = $request->filled('school_class_id')
+                ? SchoolClass::where('id', $request->school_class_id)->value('name')
+                : null;
+
+            EmployeeDepartmentHistory::create([
+                'employee_id'   => $employee->id,
+                'department_id' => $request->department_id ?: 4,
+                'start_date'    => $request->hire_date,
+                'reason'        => $className
+                    ? "Първоначално назначаване (Класен ръководител на {$className})"
+                    : 'Първоначално назначаване',
+            ]);
+        }
+
+        if ($request->filled('email')) {
+            $email = mb_strtolower(trim($request->email));
+            $username = explode('@', $email)[0] . '_' . $employee->id;
+            $hashed = Hash::make('password');
+
+            DB::table('user_accounts')->insert([
+                'employee_id'   => $employee->id,
+                'username'      => $username,
+                'email'         => $email,
+                'password_hash' => $hashed,
+                'role'          => 'EMPLOYEE',
+                'is_active'     => 1,
+                'created_at'    => now(),
+                'updated_at'    => now(),
+            ]);
+
+            DB::table('users')->insert([
+                'email'      => $email,
+                'password'   => $hashed,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        }
+
+        return redirect()->back()->with('success', 'Новият служител е добавен успешно!');
+    }
+
+    // 3. Редакция на служител + автоматична история при смяна на отдел, длъжност или клас
+    public function update(Request $request, $id)
+    {
+        if (!$this->isAdmin()) {
+            abort(403);
+        }
+
+        $employee = Employee::findOrFail($id);
+
+        $deptChanged  = $request->filled('department_id') && (int) $employee->department_id !== (int) $request->department_id;
+        $posChanged   = $request->filled('position_id') && (int) $employee->position_id !== (int) $request->position_id;
+        $classChanged = $request->has('school_class_id') && (int) $employee->school_class_id !== (int) $request->school_class_id;
+
+        if ($deptChanged || $posChanged || $classChanged) {
+            $lastHistory = EmployeeDepartmentHistory::where('employee_id', $employee->id)
+                ->whereNull('end_date')
+                ->latest('start_date')
+                ->first();
+
+            if ($lastHistory) {
+                $lastHistory->end_date = Carbon::now()->format('Y-m-d');
+                $lastHistory->save();
+            }
+
+            $newClassName = $request->filled('school_class_id')
+                ? SchoolClass::where('id', $request->school_class_id)->value('name')
+                : null;
+
+            $newPositionTitle = $request->filled('position_id')
+                ? DB::table('positions')->where('id', $request->position_id)->value('title')
+                : null;
+
+            if ($classChanged) {
+                $defaultReason = $newClassName
+                    ? "Назначен за класен ръководител на {$newClassName}"
+                    : 'Освободен от класно ръководство';
+            } elseif ($posChanged) {
+                $defaultReason = 'Промяна на длъжност: ' . ($newPositionTitle ?? 'нова позиция');
+            } else {
+                $defaultReason = 'Преместване в друг отдел';
+            }
+
+            EmployeeDepartmentHistory::create([
+                'employee_id'   => $employee->id,
+                'department_id' => $request->department_id ?: ($employee->department_id ?: 4),
+                'start_date'    => Carbon::now()->format('Y-m-d'),
+                'reason'        => $request->input('change_reason') ?: $defaultReason,
+            ]);
+        }
+
+        // Синхронизираме class_teacher_id в school_classes при промяна на класа
+        if ($classChanged) {
+            SchoolClass::where('class_teacher_id', $employee->id)
+                ->update(['class_teacher_id' => null]);
+
+            if ($request->filled('school_class_id')) {
+                // Освобождаваме предишния класен на избрания клас (ако има такъв)
+                Employee::where('school_class_id', $request->school_class_id)
+                    ->where('id', '!=', $employee->id)
+                    ->update(['school_class_id' => null]);
+
+                SchoolClass::where('id', $request->school_class_id)
+                    ->update(['class_teacher_id' => $employee->id]);
+            }
+        }
+
+        $data = $request->only([
+            'first_name', 'surname', 'last_name', 'contact',
+            'department_id', 'school_class_id', 'position_id',
+            'salary', 'remaining_leave_days', 'is_active'
+        ]);
+
+        if (isset($data['is_active']) && $data['is_active'] == '0') {
+            $data['termination_date'] = $request->input('termination_date') ?: Carbon::now()->format('Y-m-d');
+            $data['school_class_id'] = null;
+            SchoolClass::where('class_teacher_id', $employee->id)
+                ->update(['class_teacher_id' => null]);
+        } else {
+            $data['termination_date'] = null;
+        }
+
+        $employee->update($data);
+
+        return redirect()->back()->with('success', 'Данните на служителя са обновени!');
+    }
+
+    // 4. Прекратяване на работа (напускане с дата)
+    public function terminate(Request $request, $id)
+    {
+        if (!$this->isAdmin()) {
+            abort(403);
+        }
+
+        $employee = Employee::findOrFail($id);
+        $termDate = $request->input('termination_date') ?: Carbon::now()->format('Y-m-d');
+        $reason = $request->input('termination_reason')
+            ?: $request->input('reason')
+            ?: 'Прекратяване на трудово правоотношение';
+
+        $employee->is_active = 0;
+        $employee->termination_date = $termDate;
+        $employee->school_class_id = null;
+        $employee->save();
+
+        // Освобождаваме класа в school_classes
+        SchoolClass::where('class_teacher_id', $employee->id)
+            ->update(['class_teacher_id' => null]);
+
+        // Затваряме активния запис в историята
+        $lastHistory = EmployeeDepartmentHistory::where('employee_id', $employee->id)
+            ->whereNull('end_date')
+            ->latest('start_date')
+            ->first();
+
+        if ($lastHistory) {
+            $lastHistory->end_date = $termDate;
+            $lastHistory->reason = $lastHistory->reason . ' | Напуснал: ' . $reason;
+            $lastHistory->save();
+        }
+
+        // Деактивираме и потребителския акаунт
+        DB::table('user_accounts')
+            ->where('employee_id', $employee->id)
+            ->update(['is_active' => 0, 'updated_at' => now()]);
+
+        return redirect()->back()->with('success', "Договорът на {$employee->first_name} {$employee->last_name} е прекратен считано от {$termDate}.");
+    }
+
+    // 5. Назначаване / прекратяване на ВРЕМЕНЕН ДИРЕКТОР
+    public function toggleActingDirector($id)
+    {
+        if (!$this->isAdmin()) {
+            abort(403);
+        }
+
+        $employee = Employee::findOrFail($id);
+        $targetAccount = DB::table('user_accounts')->where('employee_id', $employee->id)->first();
+
+        if (!$targetAccount) {
+            return redirect()->back()->with('error', 'Този служител няма потребителски акаунт за вход в системата.');
+        }
+
+        if ((int) $employee->id === 4) {
+            return redirect()->back()->with('error', 'Титулярният директор не може да бъде променян.');
+        }
+
+        if (strtoupper($targetAccount->role) !== 'ADMIN') {
+            DB::table('user_accounts')
+                ->where('id', $targetAccount->id)
+                ->update(['role' => 'ADMIN', 'updated_at' => now()]);
+
+            EmployeeDepartmentHistory::create([
+                'employee_id'   => $employee->id,
+                'department_id' => $employee->department_id ?: 4,
+                'start_date'    => Carbon::now()->format('Y-m-d'),
+                'reason'        => 'Назначен за временен директор (заместващ)',
+            ]);
+
+            return redirect()->back()->with('success', "{$employee->first_name} {$employee->last_name} е назначен(а) за ВРЕМЕНЕН ДИРЕКТОР!");
+        } else {
+            $previousRole = in_array((int) $employee->position_id, [5, 6, 12], true) ? 'MANAGER' : 'EMPLOYEE';
+
+            DB::table('user_accounts')
+                ->where('id', $targetAccount->id)
+                ->update(['role' => $previousRole, 'updated_at' => now()]);
+
+            EmployeeDepartmentHistory::create([
+                'employee_id'   => $employee->id,
+                'department_id' => $employee->department_id ?: 4,
+                'start_date'    => Carbon::now()->format('Y-m-d'),
+                'reason'        => 'Прекратено временно заместване на директор',
+            ]);
+
+            return redirect()->back()->with('success', "Правата на временен директор за {$employee->first_name} {$employee->last_name} са прекратени.");
+        }
+    }
+
+    // 6. Обучения
+    public function addTraining(Request $request, $id)
+    {
+        if (!$this->isAdmin()) {
+            abort(403);
+        }
+
+        $request->validate([
+            'training_id'     => 'required|exists:trainings,id',
+            'status'          => 'required|in:REGISTERED,COMPLETED',
+            'completion_date' => 'nullable|date',
+        ]);
+
+        EmployeeTraining::create([
+            'employee_id'     => $id,
+            'training_id'     => $request->training_id,
+            'status'          => $request->status,
+            'completion_date' => $request->status === 'COMPLETED'
+                ? ($request->completion_date ?: Carbon::now()->format('Y-m-d'))
+                : null,
+        ]);
+
+        return redirect()->back()->with('success', 'Обучението е записано към профила на служителя!');
+    }
+
+    // 7. Годишни оценки
     public function addReview(Request $request, $id)
     {
         if (!$this->isAdmin()) {
@@ -64,6 +389,7 @@ class EmployeeController extends Controller
         return redirect()->back()->with('success', 'Годишната оценка е записана успешно!');
     }
 
+    // 8. Присъствия / Болнични / Закъснения (Директор и ЗАС/Зам.-директор)
     public function addAttendance(Request $request, $id)
     {
         if (!$this->canManageAttendanceAndReports()) {
@@ -74,162 +400,21 @@ class EmployeeController extends Controller
             'date'      => 'required|date',
             'check_in'  => 'nullable',
             'check_out' => 'nullable',
-            'status'    => 'required|in:OFFICE,REMOTE',
+            'status'    => 'required|in:OFFICE,REMOTE,SICK_LEAVE,LATE,ABSENT',
         ]);
 
         AttendanceRecord::create([
             'employee_id' => $id,
             'date'        => $request->date,
-            'check_in'    => $request->check_in,
-            'check_out'   => $request->check_out,
+            'check_in'    => $request->status === 'SICK_LEAVE' ? null : $request->check_in,
+            'check_out'   => $request->status === 'SICK_LEAVE' ? null : $request->check_out,
             'status'      => $request->status,
         ]);
 
-        return redirect()->back()->with('success', 'Присъствието е отчетено успешно!');
+        return redirect()->back()->with('success', 'Записът за присъствие/болничен е отчетен успешно!');
     }
 
-    // 1. Списък със служители (САМО ЗА ДИРЕКТОР / HR)
-    public function index()
-    {
-        if (!$this->isAdmin()) {
-            abort(403, 'Нямате достъп до списъка със служители.');
-        }
-
-        $employees = Employee::all();
-        $departments = DB::table('departments')->get();
-        $positions = DB::table('positions')->get();
-        $trainings = Training::all();
-
-        $employeeTrainings = DB::table('employee_trainings')
-            ->join('trainings', 'employee_trainings.training_id', '=', 'trainings.id')
-            ->select('employee_trainings.*', 'trainings.title', 'trainings.provider')
-            ->get()
-            ->groupBy('employee_id');
-
-        return view('employees.index', compact(
-            'employees',
-            'departments',
-            'positions',
-            'trainings',
-            'employeeTrainings'
-        ));
-    }
-
-    // 2. Добавяне на нов служител (САМО ЗА ДИРЕКТОР / HR)
-    public function store(Request $request)
-    {
-        if (!$this->isAdmin()) {
-            abort(403);
-        }
-
-        $request->validate([
-            'first_name'    => 'required|string|max:50',
-            'surname'       => 'required|string|max:50',
-            'last_name'     => 'required|string|max:50',
-            'egn'           => 'required|string|max:20',
-            'hire_date'     => 'required|date',
-            'department_id' => 'nullable|integer',
-            'position_id'   => 'nullable|integer',
-            'salary'        => 'nullable|numeric',
-            'contact'       => 'nullable|string|max:255',
-        ]);
-
-        $employee = Employee::create([
-            'first_name'           => $request->first_name,
-            'surname'              => $request->surname,
-            'last_name'            => $request->last_name,
-            'egn_encrypted'        => 'ENC_EGN_' . $request->egn,
-            'contact'              => $request->contact,
-            'hire_date'            => $request->hire_date,
-            'department_id'        => $request->department_id,
-            'position_id'          => $request->position_id,
-            'remaining_leave_days' => 20,
-            'salary'               => $request->salary,
-            'is_active'            => 1,
-        ]);
-
-        if ($request->department_id) {
-            EmployeeDepartmentHistory::create([
-                'employee_id'   => $employee->id,
-                'department_id' => $request->department_id,
-                'start_date'    => $request->hire_date,
-                'reason'        => 'Първоначално назначаване',
-            ]);
-        }
-
-        return redirect()->back()->with('success', 'Новият служител е добавен успешно!');
-    }
-
-    // 3. Редакция на служител + автоматична история при смяна на отдел
-    public function update(Request $request, $id)
-    {
-        if (!$this->isAdmin()) {
-            abort(403);
-        }
-
-        $employee = Employee::findOrFail($id);
-
-        if ($request->filled('department_id') && $employee->department_id != $request->department_id) {
-            $lastHistory = EmployeeDepartmentHistory::where('employee_id', $employee->id)
-                ->whereNull('end_date')
-                ->latest('start_date')
-                ->first();
-
-            if ($lastHistory) {
-                $lastHistory->end_date = Carbon::now();
-                $lastHistory->save();
-            }
-
-            EmployeeDepartmentHistory::create([
-                'employee_id'   => $employee->id,
-                'department_id' => $request->department_id,
-                'start_date'    => Carbon::now(),
-                'reason'        => $request->input('change_reason', 'Промяна на отдел от HR'),
-            ]);
-        }
-
-        $data = $request->only([
-            'first_name', 'surname', 'last_name', 'contact',
-            'department_id', 'position_id', 'salary', 'remaining_leave_days', 'is_active'
-        ]);
-
-        if (isset($data['is_active']) && $data['is_active'] == '0') {
-            $data['termination_date'] = $request->input('termination_date') ?: Carbon::now()->format('Y-m-d');
-        } else {
-            $data['termination_date'] = null;
-        }
-
-        $employee->update($data);
-
-        return redirect()->back()->with('success', 'Данните на служителя са обновени!');
-    }
-
-    // 4. Записване на обучение към служител (САМО ЗА ДИРЕКТОР / HR)
-    public function addTraining(Request $request, $id)
-    {
-        if (!$this->isAdmin()) {
-            abort(403);
-        }
-
-        $request->validate([
-            'training_id'     => 'required|exists:trainings,id',
-            'status'          => 'required|in:REGISTERED,COMPLETED',
-            'completion_date' => 'nullable|date',
-        ]);
-
-        EmployeeTraining::create([
-            'employee_id'     => $id,
-            'training_id'     => $request->training_id,
-            'status'          => $request->status,
-            'completion_date' => $request->status === 'COMPLETED'
-                ? ($request->completion_date ?: Carbon::now()->format('Y-m-d'))
-                : null,
-        ]);
-
-        return redirect()->back()->with('success', 'Обучението е записано към профила на служителя!');
-    }
-
-    // 5. Личен профил (ДОСТЪПЕН ЗА ВСЕКИ СЛУЖИТЕЛ - САМО НЕГОВИТЕ ДАННИ)
+    // 9. Личен профил
     public function myProfile()
     {
         $user = auth()->user();
@@ -242,7 +427,7 @@ class EmployeeController extends Controller
             abort(404, 'Няма свързан служител с този акаунт.');
         }
 
-        $employee = Employee::findOrFail($account->employee_id);
+        $employee = Employee::with('schoolClass')->findOrFail($account->employee_id);
 
         $history = EmployeeDepartmentHistory::where('employee_id', $employee->id)
             ->orderBy('start_date', 'desc')

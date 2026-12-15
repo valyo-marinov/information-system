@@ -34,7 +34,18 @@ class ReportController extends Controller
             ->where('end_date', '>=', $today)
             ->select('employees.first_name', 'employees.last_name', 'leave_types.name as leave_name', 'end_date')
             ->get();
-
+          // Разбивка на отсъстващите днес по всички видове от leave_types
+$onLeaveTodayByType = DB::table('leave_types')
+    ->leftJoin('leave_requests', function ($join) use ($today) {
+        $join->on('leave_types.id', '=', 'leave_requests.leave_type_id')
+            ->whereRaw('LOWER(leave_requests.status) = ?', ['approved'])
+            ->where('leave_requests.start_date', '<=', $today)
+            ->where('leave_requests.end_date', '>=', $today);
+    })
+    ->select('leave_types.name', DB::raw('COUNT(leave_requests.id) as total'))
+    ->groupBy('leave_types.id', 'leave_types.name')
+    ->orderBy('leave_types.id')
+    ->get();
         // 2. Оставащи дни платен отпуск по служители
         $leaveBalances = Employee::select('first_name', 'last_name', 'remaining_leave_days')
             ->where('is_active', 1)
@@ -69,13 +80,14 @@ class ReportController extends Controller
             ->orderBy('first_name')
             ->get();
 
-        return view('reports.index', compact(
-            'onLeaveToday',
-            'leaveBalances',
-            'employeesByDepartment',
-            'monthlyAttendance',
-            'employeesList',
-            'today'
-        ));
+    return view('reports.index', compact(
+    'onLeaveToday',
+    'onLeaveTodayByType',
+    'leaveBalances',
+    'employeesByDepartment',
+    'monthlyAttendance',
+    'employeesList',
+    'today'
+));
     }
 }
